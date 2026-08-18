@@ -1,0 +1,150 @@
+name: 'Git Commit Action'
+description: 'Commit and push the changes made during a workflow run. Pure git + bash, no dependencies.'
+author: 'kkkgo'
+
+branding:
+  icon: 'git-commit'
+  color: 'green'
+
+inputs:
+  add:
+    description: >-
+      Pathspecs / arguments passed to `git add`.
+      A single line is split on whitespace (e.g. `Cargo.lock`, `-A`, `src dist`).
+      Use one pathspec per line if a path contains spaces.
+    required: false
+    default: '.'
+
+outputs:
+  committed:
+    description: "'true' if a commit was created, otherwise 'false'."
+    value: ${{ steps.git-commit.outputs.committed }}
+  pushed:
+    description: "'true' if the commit was pushed, otherwise 'false'."
+    value: ${{ steps.git-commit.outputs.pushed }}
+  commit_sha:
+    description: 'The SHA of the created commit (empty if nothing was committed).'
+    value: ${{ steps.git-commit.outputs.commit_sha }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: git-commit
+      shell: bash
+      env:
+        INPUT_ADD: ${{ inputs.add }}
+      run: |
+        set -euo pipefail
+
+        # ---- hard-coded identity -------------------------------------------
+        AUTHOR_NAME='Github Actions'
+        AUTHOR_EMAIL='actions@github.com'
+        COMMITTER_NAME='Github Actions'
+        COMMITTER_EMAIL='actions@github.com'
+
+        # identity flags, applied per-command so the repo config is never modified
+        GIT_ID=(-c "user.name=$COMMITTER_NAME" -c "user.email=$COMMITTER_EMAIL")
+
+        out() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+
+        cd "${GITHUB_WORKSPACE:-$PWD}"
+
+        # Runner UID may differ from the checkout owner (containers, self-hosted).
+        git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
+
+        if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          echo "::error::'$PWD' is not a git repository. Run actions/checkout first."
+          exit 1
+        fi
+
+        # ---- target branch --------------------------------------------------
+        branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+        if [ -z "$branch" ]; then
+          # Detached HEAD (e.g. pull_request events): fall back to the event refs.
+          branch="${GITHUB_HEAD_REF:-}"
+          if [ -z "$branch" ] && [ "${GITHUB_REF_TYPE:-}" = 'branch' ]; then
+            branch="${GITHUB_REF_NAME:-}"
+          fi
+          if [ -z "$branch" ]; then
+            echo "::error::HEAD is detached and no target branch could be determined."
+            exit 1
+          fi
+          echo "::notice::HEAD is detached, using branch '$branch'."
+        fi
+        echo "Repository: $PWD"
+        echo "Branch:     $branch"
+
+        # ---- build the `git add` argument list -------------------------------
+        add_args=()
+        if [ "$(printf '%s\n' "${INPUT_ADD:-}" | grep -c '[^[:space:]]' || true)" -gt 1 ]; then
+          # multi-line: one pathspec per line, spaces preserved
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            case "$line" in
+              *[![:space:]]*) add_args[${#add_args[@]}]="$line" ;;
+            esac
+          done <<< "${INPUT_ADD:-}"
+        else
+          # single line: split on whitespace
+          read -r -a add_args <<< "${INPUT_ADD:-}" || true
+        fi
+        if [ "${#add_args[@]}" -eq 0 ]; then
+          add_args=('.')
+        fi
+
+        echo "Running: git add ${add_args[*]}"
+        git add "${add_args[@]}" || echo "::warning::'git add' exited with an error (pathspec may not match anything); continuing."
+
+        # ---- anything to commit? --------------------------------------------
+        if git diff --cached --quiet --ignore-submodules --; then
+          echo 'Nothing to commit, working tree clean.'
+          out committed false
+          out pushed false
+          out commit_sha ''
+          exit 0
+        fi
+
+        git diff --cached --name-status || true
+
+        # ---- commit ----------------------------------------------------------
+        message="Commit from GitHub Actions (${GITHUB_WORKFLOW:-workflow})"
+        git "${GIT_ID[@]}" commit --no-verify -m "$message" --author="$AUTHOR_NAME <$AUTHOR_EMAIL>"
+
+        commit_sha="$(git rev-parse HEAD)"
+        out committed true
+        out commit_sha "$commit_sha"
+        echo "Committed $commit_sha"
+
+        # ---- push ------------------------------------------------------------
+        if ! git remote get-url origin >/dev/null 2>&1; then
+          echo "::warning::No 'origin' remote, skipping push."
+          out pushed false
+          exit 0
+        fi
+
+        pushed=false
+        attempt=1
+        max_attempts=3
+        while [ "$attempt" -le "$max_attempts" ]; do
+          if git push origin "HEAD:refs/heads/$branch"; then
+            pushed=true
+            break
+          fi
+          if [ "$attempt" -lt "$max_attempts" ]; then
+            echo "::warning::Push attempt $attempt failed, rebasing onto origin/$branch and retrying."
+            if git fetch origin "$branch"; then
+              git "${GIT_ID[@]}" rebase FETCH_HEAD || { git rebase --abort >/dev/null 2>&1 || true; }
+            fi
+            sleep $(( attempt * 3 ))
+          fi
+          attempt=$(( attempt + 1 ))
+        done
+
+        if [ "$pushed" != 'true' ]; then
+          out pushed false
+          echo "::error::Failed to push to '$branch' after $max_attempts attempts. Does the job have 'permissions: contents: write'?"
+          exit 1
+        fi
+
+        out pushed true
+        echo "Pushed $(git rev-parse HEAD) to $branch"

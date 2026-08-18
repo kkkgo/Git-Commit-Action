@@ -1,0 +1,69 @@
+name: Self test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  lint:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Extract the composite script
+        run: |
+          sed -n '/^      run: |$/,$p' action.yml | tail -n +2 | sed 's/^        //' > /tmp/action-script.sh
+
+      - name: shellcheck
+        run: shellcheck --shell=bash /tmp/action-script.sh
+
+  test:
+    name: end-to-end
+    runs-on: ubuntu-latest
+    # forks get a read-only token and cannot push
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Create a throwaway branch
+        run: git checkout -b "self-test/${{ github.run_id }}"
+
+      - name: Change a file
+        run: date -u +%FT%TZ > self-test.txt
+
+      - name: Commit it
+        id: commit
+        uses: ./
+        with:
+          add: self-test.txt
+
+      - name: Nothing to commit this time
+        id: noop
+        uses: ./
+
+      - name: Check the results
+        env:
+          BRANCH: self-test/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test '${{ steps.commit.outputs.committed }}' = 'true'
+          test '${{ steps.commit.outputs.pushed }}'    = 'true'
+          test -n '${{ steps.commit.outputs.commit_sha }}'
+          test '${{ steps.noop.outputs.committed }}'   = 'false'
+          git fetch origin "$BRANCH"
+          test "$(git rev-parse FETCH_HEAD)" = '${{ steps.commit.outputs.commit_sha }}'
+          test "$(git log -1 --pretty=%an FETCH_HEAD)" = 'Github Actions'
+          test "$(git log -1 --pretty=%ae FETCH_HEAD)" = 'actions@github.com'
+          test "$(git log -1 --pretty=%cn FETCH_HEAD)" = 'Github Actions'
+          test "$(git log -1 --pretty=%ce FETCH_HEAD)" = 'actions@github.com'
+          echo 'All assertions passed.'
+
+      - name: Delete the throwaway branch
+        if: always()
+        run: git push origin --delete "self-test/${{ github.run_id }}" || true
